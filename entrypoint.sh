@@ -7,9 +7,10 @@
 #     drop to devbox/uid 1000)
 #     运行时目录与权限（root 引导：mkdir+chown bind mount 后降权到 devbox/uid 1000 运行）
 #  0.5 Install agents on demand (controlled by AGENT: claude/codex/opencode/grok/cursor/
-#     kimi/copilot/agy/pi; NPM_REGISTRY can point at a mirror)
+#     kimi/copilot/agy/pi; NPM_REGISTRY can point at a mirror; AGENT_UPDATE decides whether an
+#     existing install is refreshed on every start — see the 0.5 block below)
 #     按需安装 agent（AGENT 变量控制：claude/codex/opencode/grok/cursor/kimi/copilot/agy/pi，
-#     NPM_REGISTRY 可配镜像）
+#     NPM_REGISTRY 可配镜像；已装的 agent 是否每次启动都刷新由 AGENT_UPDATE 决定，见下方 0.5 段）
 #  1. (Optional) start Tailscale when TS_AUTHKEY is set (userspace mode, no privileges)
 #     （可选）TS_AUTHKEY 存在时启动 Tailscale（userspace 模式，无需特权）
 #  1.5-1.8 Generate per-agent custom endpoint configs from CODEX_* / GROK_* / PI_* /
@@ -99,23 +100,43 @@ TS_CONNECTED=0        # Whether `tailscale up` actually succeeded / tailscale up
 # ---------------------------------------------------------------------------
 # 0.5) Install agents on demand — not baked into the image; installed at startup to keep it small
 #    AGENT          : comma-separated, e.g. claude / codex / opencode / grok / cursor / kimi / copilot / agy / pi / none
+#    AGENT_UPDATE   : all (default) / npm / false — refresh existing installs on every start
 #    NPM_REGISTRY   : npm registry, use https://registry.npmmirror.com in mainland China
-#    CLAUDE_VERSION / CODEX_VERSION / OPENCODE_VERSION / COPILOT_VERSION / PI_VERSION : pin versions (default latest)
+#    CLAUDE_VERSION / CODEX_VERSION / OPENCODE_VERSION / COPILOT_VERSION / PI_VERSION / PI_ACP_VERSION : pin versions (default latest)
 #    Runs as non-root: npm installs use a user-level prefix into ~/.local/bin; curl installers likewise
 # 0.5) 按需安装 agent —— 镜像里不预装，启动时按需安装以缩小体积
 #    AGENT          : 逗号分隔，如 claude / codex / opencode / grok / cursor / kimi / copilot / agy / pi / none
+#    AGENT_UPDATE   : all（默认）/ npm / false —— 是否每次启动都刷新已装好的 agent
 #    NPM_REGISTRY   : npm 镜像地址，国内用户可设 https://registry.npmmirror.com
-#    CLAUDE_VERSION / CODEX_VERSION / OPENCODE_VERSION / COPILOT_VERSION / PI_VERSION : 版本锁定（默认 latest）
+#    CLAUDE_VERSION / CODEX_VERSION / OPENCODE_VERSION / COPILOT_VERSION / PI_VERSION / PI_ACP_VERSION : 版本锁定（默认 latest）
 #    以非 root 运行：npm 装的用用户级 prefix 装到 ~/.local/bin；curl 安装脚本同理
 # ---------------------------------------------------------------------------
 export PATH="$HOME/.local/bin:${PATH}"
 NPM_PREFIX="$HOME/.local"
 NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmjs.org}"
 
+# Whether an existing agent install is left alone or refreshed on every container start
+# AGENT_UPDATE:
+#   all  (default): on every start, re-run the install for everything in AGENT — npm installs
+#         for claude/codex/opencode/copilot/pi/pi-acp, and the vendors' own scripts for
+#         grok/cursor/kimi/agy. No agent is ever left on an older release, at the cost of
+#         re-downloading those CLIs whenever the container restarts.
+#   npm  : refresh only the npm-based agents. Cheap — with nothing newer, npm only fetches
+#         metadata; the script-installed CLIs are left as they are.
+#   false: never touch an existing install — fastest start, works with no network at all.
+# 已安装的 agent 是保留还是每次启动都刷新，由 AGENT_UPDATE 决定：
+#   all（默认）：每次启动都把 AGENT 里的都重装一遍——claude/codex/opencode/copilot/pi/pi-acp
+#         走 npm，grok/cursor/kimi/agy 走官方安装脚本。这样不会有 agent 留在旧版本上，
+#         代价是每次重启容器都要重新下载那几个 CLI。
+#   npm ：只刷新 npm 装的那几个。开销很小：没新版本时只取一次元数据；
+#         脚本装的 CLI 保持原样。
+#   false：绝不碰已装好的东西——启动最快，完全无网络也能用。
+AGENT_UPDATE="$(echo "${AGENT_UPDATE:-all}" | tr '[:upper:]' '[:lower:]')"
+
 install_agent() {
   local pkg="$1" version="$2" bin="$3"
-  if command -v "$bin" >/dev/null 2>&1; then
-    log "Agent '$bin' already available: $(command -v "$bin") (to lock a version with ${bin^^}_VERSION, remove the old install first) | 已就绪（设了 ${bin^^}_VERSION 锁版本需先手动删除旧安装）"
+  if [ "$AGENT_UPDATE" = "false" ] && command -v "$bin" >/dev/null 2>&1; then
+    log "Agent '$bin' already available: $(command -v "$bin") (AGENT_UPDATE=false; set AGENT_UPDATE=all to upgrade) | 已就绪（AGENT_UPDATE=false；设 all 可升级）"
     return 0
   fi
   log "Installing $bin ($pkg@$version) from $NPM_REGISTRY ..."
@@ -125,6 +146,13 @@ install_agent() {
     log "$bin installed: $(command -v "$bin" || echo "$NPM_PREFIX/bin/$bin")"
   else
     log "WARNING: failed to install $bin — see /tmp/install-${bin}.log (check NPM_REGISTRY / network)."
+    # An upgrade removes the old version before writing the new one, so a failure can leave
+    # nothing behind — say so explicitly instead of letting it look like a harmless retry.
+    # 升级会先删旧版本再写新版本，因此失败可能什么都不剩；这种情况要明说，
+    # 不能让它看起来只是一次无害的重试。
+    if ! command -v "$bin" >/dev/null 2>&1; then
+      log "         '$bin' is gone after the failed install — retry with: npm install -g --prefix \"$NPM_PREFIX\" $pkg@$version --registry=\"$NPM_REGISTRY\""
+    fi
   fi
 }
 
@@ -132,8 +160,10 @@ install_agent() {
 # 通过官方 curl 安装脚本装的 agent（不走 npm registry，国内下载可能较慢）
 install_curl() {
   local url="$1" bin="$2"
-  if command -v "$bin" >/dev/null 2>&1; then
-    log "Agent '$bin' already available: $(command -v "$bin")"
+  # Script installers re-download the whole CLI, so only AGENT_UPDATE=all re-runs them.
+  # 脚本安装器会重新下载整个 CLI，因此只有 AGENT_UPDATE=all 才重跑它们。
+  if [ "$AGENT_UPDATE" != "all" ] && command -v "$bin" >/dev/null 2>&1; then
+    log "Agent '$bin' already available: $(command -v "$bin") (AGENT_UPDATE=$AGENT_UPDATE; set AGENT_UPDATE=all to re-run its installer) | 已就绪（AGENT_UPDATE=$AGENT_UPDATE；设 all 可重跑其安装脚本）"
     return 0
   fi
   log "Installing $bin from $url ..."
@@ -142,6 +172,9 @@ install_curl() {
     log "$bin installed: $(command -v "$bin" || echo "$NPM_PREFIX/bin/$bin")"
   else
     log "WARNING: failed to install $bin — see /tmp/install-${bin}.log (network / proxy issue; consider installing manually in China) | 安装失败 —— 见日志（网络可达性/代理问题，国内可考虑手动安装）"
+    if ! command -v "$bin" >/dev/null 2>&1; then
+      log "         '$bin' is gone after the failed install — retry with: curl -fsSL $url | bash"
+    fi
   fi
 }
 
@@ -163,6 +196,15 @@ for a in "${AGENT_LIST[@]}"; do
     *)           log "WARNING: unknown agent '$a' in AGENT (supported: claude, codex, opencode, grok, cursor, kimi, copilot, agy, pi, none)." ;;
   esac
 done
+
+# Pi under MindFS goes through the `pi-acp` ACP bridge: MindFS detects that executable, not
+# `pi` itself, so without it Pi never shows up when CONTROL=mindfs. Installed here rather
+# than in the loop above so a HAPI-only setup does not pull it in.
+# MindFS 下 Pi 走的是 `pi-acp` 这个 ACP 桥：它检测的是 `pi-acp` 而非 `pi` 本身，
+# 缺了它 CONTROL=mindfs 时 Pi 根本不会出现。放在循环外装，纯 HAPI 用法不会多装一个包。
+if [ "$CONTROL" = "mindfs" ] && command -v pi >/dev/null 2>&1; then
+  install_agent "pi-acp" "${PI_ACP_VERSION:-latest}" pi-acp
+fi
 
 # ---------------------------------------------------------------------------
 # 1) Tailscale (optional: enabled only when TS_AUTHKEY is set)
@@ -269,30 +311,71 @@ fi
 # 1.6) Grok — generate ~/.grok/config.toml (env_key style)
 #      The official xAI endpoint only needs XAI_API_KEY (read natively by grok). api_backend
 #      defaults to chat_completions (most compatible with relays); can also be responses / messages.
+#      GROK_MODEL accepts a comma-separated list of model ids; each one becomes its own
+#      [model.<id>] table, so several gateway models can be offered at once.
 # 1.6) Grok —— 生成 ~/.grok/config.toml（env_key 方式）
 #      官方 xAI 端点只需 XAI_API_KEY（grok 原生读取）。api_backend 默认 chat_completions
 #      （中转站最通用），也可设 responses / messages。
+#      GROK_MODEL 支持逗号分隔的多个模型 id，每个生成一张 [model.<id>] 表，可同时提供多个网关模型。
 GROK_HOME="${HOME}/.grok"
 gen_grok() {
-  printf '%s\n' \
-    '[model.custom]' \
-    "model = \"${GROK_MODEL:-grok-4.5}\"" \
-    "base_url = \"$GROK_BASE_URL\"" \
-    "api_backend = \"${GROK_API_BACKEND:-chat_completions}\"" \
-    'env_key = "GROK_API_KEY"' \
-    >"$GROK_HOME/config.toml"
-  log "Grok: generated $GROK_HOME/config.toml (base_url=$GROK_BASE_URL, model=${GROK_MODEL:-grok-4.5}, api_backend=${GROK_API_BACKEND:-chat_completions})"
+  local id key first=1 seen="" names=""
+  local -a grok_models=()
+  # Comma-separated model ids / 逗号分隔的模型 id
+  IFS=',' read -r -a grok_models <<< "${GROK_MODEL:-grok-4.5}"
+  : >"$GROK_HOME/config.toml"
+  for id in "${grok_models[@]}"; do
+    id="$(echo "$id" | xargs)"   # Trim spaces / 去空格
+    [ -n "$id" ] || continue
+    # Duplicate table names are a TOML error, so drop repeated ids / 重复的表名会让 TOML 报错，故去重
+    case " $seen " in *" $id "*) continue ;; esac
+    seen+=" $id"
+    # TOML bare keys allow only A-Za-z0-9_-; model ids often contain '/', so quote when needed
+    # TOML 裸键只接受 A-Za-z0-9_-；模型 id 常含 "/"，必要时给键加引号
+    case "$id" in
+      *[!A-Za-z0-9_-]*) key="\"$id\"" ;;
+      *)                key="$id" ;;
+    esac
+    [ "$first" -eq 1 ] || printf '\n' >>"$GROK_HOME/config.toml"
+    first=0
+    printf '%s\n' \
+      "[model.$key]" \
+      "model = \"$id\"" \
+      "base_url = \"$GROK_BASE_URL\"" \
+      "api_backend = \"${GROK_API_BACKEND:-chat_completions}\"" \
+      'env_key = "GROK_API_KEY"' \
+      >>"$GROK_HOME/config.toml"
+    names+="${names:+, }$id"
+  done
+  log "Grok: generated $GROK_HOME/config.toml (base_url=$GROK_BASE_URL, models=$names, api_backend=${GROK_API_BACKEND:-chat_completions})"
 }
 gen_config "Grok" "$GROK_HOME/config.toml" "${GROK_BASE_URL:-}" "${GROK_API_KEY:-}" gen_grok GROK_BASE_URL GROK_API_KEY
 
 # 1.7) Pi — generate ~/.pi/agent/models.json. Pi is third-party only with no official
 #      backend, so a provider must be configured.
+#      PI_MODEL accepts a comma-separated list of model ids (spaces are trimmed); each entry
+#      is written minimally as { id, reasoning } — pi fills contextWindow / maxTokens / the
+#      rest from its own defaults.
 #      apiKey uses $PI_API_KEY env interpolation (no secret on disk; Pi reads it at runtime).
 #      PI_API defaults to openai-completions.
 # 1.7) Pi —— 生成 ~/.pi/agent/models.json。Pi 纯第三方、无官方后端，必须配置 provider。
+#      PI_MODEL 支持逗号分隔的多个模型 id（自动去空格）；每条只写精简的 { id, reasoning }，
+#      contextWindow / maxTokens 等其余字段交给 pi 用默认值。
 #      apiKey 写 $PI_API_KEY 环境变量插值（密钥不落盘，Pi 运行时从环境读取）。PI_API 默认 openai-completions。
 PI_HOME="${HOME}/.pi/agent"
 gen_pi() {
+  local id model_lines="" model_names="" sep=""
+  local -a pi_models=()
+  # Comma-separated model ids -> one {"id": ..., "reasoning": true} entry per model
+  # 逗号分隔的模型 id -> 每个模型一条 {"id": ..., "reasoning": true}
+  IFS=',' read -r -a pi_models <<< "${PI_MODEL:-gpt-4o-mini}"
+  for id in "${pi_models[@]}"; do
+    id="$(echo "$id" | xargs)"   # Trim spaces / 去空格
+    [ -n "$id" ] || continue
+    model_lines+="${sep}        { \"id\": \"$id\", \"reasoning\": true }"
+    model_names+="${model_names:+, }$id"
+    sep=$',\n'
+  done
   # shellcheck disable=SC2016  # $PI_API_KEY 故意写为字面量（密钥不落盘）/ intentionally literal (runtime env interpolation; no secret on disk)
   printf '%s\n' \
     '{' \
@@ -302,33 +385,44 @@ gen_pi() {
     '      "api": "'"${PI_API:-openai-completions}"'",' \
     '      "apiKey": "$PI_API_KEY",' \
     '      "models": [' \
-    '        {' \
-    '          "id": "'"${PI_MODEL:-gpt-4o-mini}"'",' \
-    '          "name": "'"${PI_MODEL:-gpt-4o-mini}"'",' \
-    '          "contextWindow": 128000,' \
-    '          "maxTokens": 16384,' \
-    '          "reasoning": false' \
-    '        }' \
+    "$model_lines" \
     '      ]' \
     '    }' \
     '  }' \
     '}' \
     >"$PI_HOME/models.json"
-  log "Pi: generated $PI_HOME/models.json (base_url=$PI_BASE_URL, model=${PI_MODEL:-gpt-4o-mini}, api=${PI_API:-openai-completions}; apiKey from env interpolation, not stored on disk) | Pi：已生成（apiKey 用环境变量插值，不落盘）"
+  log "Pi: generated $PI_HOME/models.json (base_url=$PI_BASE_URL, api=${PI_API:-openai-completions}, models=$model_names; apiKey from env interpolation, not stored on disk) | Pi：已生成（apiKey 用环境变量插值，不落盘）"
 }
 gen_config "Pi" "$PI_HOME/models.json" "${PI_BASE_URL:-}" "${PI_API_KEY:-}" gen_pi PI_BASE_URL PI_API_KEY
 
 # 1.8) OpenCode — generate ~/.config/opencode/opencode.json
 #      apiKey uses {env:OPENCODE_API_KEY} interpolation, so no secret is stored on disk.
+#      OPENCODE_MODEL accepts a comma-separated list of model ids: the first becomes the
+#      default `model`, the rest stay selectable in /models.
 # 1.8) OpenCode —— 生成 ~/.config/opencode/opencode.json
 #      apiKey 用 {env:OPENCODE_API_KEY} 插值，密钥不落盘。
+#      OPENCODE_MODEL 支持逗号分隔的多个模型 id：第一个作为默认 model，其余在 /models 里可选。
 OPENCODE_HOME="${HOME}/.config/opencode"
 gen_opencode() {
+  local id model_entries="" sep="" names="" default_model=""
+  local -a opencode_models=()
+  # Comma-separated model ids / 逗号分隔的模型 id
+  IFS=',' read -r -a opencode_models <<< "${OPENCODE_MODEL:-gpt-4o-mini}"
+  for id in "${opencode_models[@]}"; do
+    id="$(echo "$id" | xargs)"   # Trim spaces / 去空格
+    [ -n "$id" ] || continue
+    [ -n "$default_model" ] || default_model="$id"
+    model_entries+="${sep}        \"$id\": {
+          \"name\": \"$id\"
+        }"
+    names+="${names:+, }$id"
+    sep=$',\n'
+  done
   # shellcheck disable=SC2016  # $schema 里的 $ 是 JSON 字段名，故意不展开 / the $ in $schema is a JSON key name, not expanded
   printf '%s\n' \
     '{' \
     '  "$schema": "https://opencode.ai/config.json",' \
-    '  "model": "custom/'"${OPENCODE_MODEL:-gpt-4o-mini}"'",' \
+    '  "model": "custom/'"$default_model"'",' \
     '  "provider": {' \
     '    "custom": {' \
     '      "npm": "@ai-sdk/openai-compatible",' \
@@ -338,15 +432,13 @@ gen_opencode() {
     '        "apiKey": "{env:OPENCODE_API_KEY}"' \
     '      },' \
     '      "models": {' \
-    '        "'"${OPENCODE_MODEL:-gpt-4o-mini}"'": {' \
-    '          "name": "'"${OPENCODE_MODEL:-gpt-4o-mini}"'"' \
-    '        }' \
+    "$model_entries" \
     '      }' \
     '    }' \
     '  }' \
     '}' \
     >"$OPENCODE_HOME/opencode.json"
-  log "OpenCode: generated $OPENCODE_HOME/opencode.json (base_url=$OPENCODE_BASE_URL, model=${OPENCODE_MODEL:-gpt-4o-mini}; apiKey via {env:OPENCODE_API_KEY}, not stored on disk) | OpenCode：已生成（apiKey 用 {env:OPENCODE_API_KEY} 插值，不落盘）"
+  log "OpenCode: generated $OPENCODE_HOME/opencode.json (base_url=$OPENCODE_BASE_URL, models=$names, default=$default_model; apiKey via {env:OPENCODE_API_KEY}, not stored on disk) | OpenCode：已生成（apiKey 用 {env:OPENCODE_API_KEY} 插值，不落盘）"
 }
 gen_config "OpenCode" "$OPENCODE_HOME/opencode.json" "${OPENCODE_BASE_URL:-}" "${OPENCODE_API_KEY:-}" gen_opencode OPENCODE_BASE_URL OPENCODE_API_KEY
 
@@ -484,9 +576,8 @@ trap cleanup TERM INT
 
 log "Container ready. Control layer: $CONTROL | 容器就绪，控制层：$CONTROL"
 if [ "$CONTROL" = "mindfs" ]; then
-  log "  - Agents (AGENT=$AGENTS): MindFS auto-detects installed agents (~1 min) | agent（AGENT=$AGENTS）：MindFS 启动后会自动检测已安装的 agent（约 1 分钟）"
-  log "    Supported: Claude / Codex / OpenCode / Grok / Cursor / Kimi / Copilot (7) | 支持：Claude / Codex / OpenCode / Grok / Cursor / Kimi / Copilot 共 7 个"
-  log "    Pi and Antigravity are not supported by MindFS (they will not show up) | Pi 与 Antigravity 不在 MindFS 支持范围内（即使 AGENT 里装了也不会出现）"
+  log "  - Agents (AGENT=$AGENTS): MindFS auto-detects the agent CLIs it knows (~1 min) | agent（AGENT=$AGENTS）：MindFS 会自动检测它认识的 agent CLI（约 1 分钟）"
+  log "    Antigravity is not among them; Pi needs the pi-acp bridge (installed automatically) | Antigravity 不在其中；Pi 需要 pi-acp 桥（镜像已自动安装）"
   if [ "$MINDFS_NO_RELAYER" = "true" ] && [ "$TS_CONNECTED" = "1" ]; then
     log "  - Access (Tailscale): install the Tailscale app on your phone with the same tailnet, then open http://<tailnet-IP>:${MINDFS_PORT} | 访问入口（Tailscale）：手机装 Tailscale App 登录同一 tailnet，浏览器打开 http://<tailnet-IP>:${MINDFS_PORT}"
     log "    tailnet IP：docker exec -u devbox <container> tailscale ip -4"

@@ -5,13 +5,7 @@
       "api": "openai-completions",
       "apiKey": "$PI_API_KEY",
       "models": [
-        {
-          "id": "your-model-id",
-          "name": "Your Model",
-          "reasoning": false,
-          "contextWindow": 128000,
-          "maxTokens": 16384
-        }
+        { "id": "your-model-id", "reasoning": true }
       ]
     }
   }

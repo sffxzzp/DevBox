@@ -92,15 +92,27 @@ RUN npm install -g @twsxtd/hapi --registry=${NPM_REGISTRY}
 # Mutually exclusive with HAPI; selected by entrypoint's CONTROL var
 # (CONTROL=hapi|mindfs). Only the binary and its bundled agents.json are installed
 # (MindFS uses it to auto-detect installed agent CLIs).
-#   pin version:    --build-arg MINDFS_VERSION=v0.5.1
+#   version:        latest by default — the newest release tag is resolved at build time.
+#                   Pin with --build-arg MINDFS_VERSION=vX.Y.Z, which is also the fallback
+#                   when the GitHub API is unreachable (e.g. building through a mirror).
 #   download base:  --build-arg MINDFS_BASE_URL=https://github.com (use a mirror in China)
 # 与 HAPI 互斥，由 entrypoint 的 CONTROL 变量选择（CONTROL=hapi|mindfs）。
 # 只装二进制和它自带的 agents.json（MindFS 靠此自动检测已安装的 agent CLI）。
-#   版本锁定： --build-arg MINDFS_VERSION=v0.5.1
+#   版本： 默认 latest —— 构建时解析最新 release tag。可用
+#          --build-arg MINDFS_VERSION=vX.Y.Z 锁定；GitHub API 不可达时也用这个方式钉住。
 #   下载源前缀：--build-arg MINDFS_BASE_URL=https://github.com（国内可换镜像站点）
-ARG MINDFS_VERSION=v0.5.1
+ARG MINDFS_VERSION=latest
 ARG MINDFS_BASE_URL=https://github.com
 RUN set -eux; \
+    if [ "$MINDFS_VERSION" = "latest" ]; then \
+        MINDFS_VERSION="$(curl -fsSL https://api.github.com/repos/a9gent/mindfs/releases/latest \
+            | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)"; \
+        [ -n "$MINDFS_VERSION" ] || { \
+            echo "failed to resolve the latest MindFS release — pass --build-arg MINDFS_VERSION=vX.Y.Z" >&2; \
+            exit 1; \
+        }; \
+        echo "MindFS: resolved latest release -> $MINDFS_VERSION"; \
+    fi; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in \
         amd64) m=amd64 ;; \
