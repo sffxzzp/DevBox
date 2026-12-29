@@ -259,22 +259,49 @@ export HAPI_LISTEN_HOST="${HAPI_LISTEN_HOST:-127.0.0.1}"
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # 1.5-1.8) Per-agent custom endpoint configs (optional) — generated from env vars
-#      Shared guard gen_config: when both required vars are set and the target file does not
-#      exist -> mkdir + call the generator; when only one is set -> warn. Each generator
-#      writes the file (printf avoids expanding special chars) and logs details.
-#      Existing config files are never overwritten (a mounted file takes precedence).
+#      Shared guard gen_config: an existing target file wins by default (never overwritten);
+#      with CONFIG_FORCE_OVERWRITE=true it is regenerated from env whenever both required
+#      vars are set. Otherwise: both required vars set -> mkdir + call the generator; only
+#      one set -> warn and name the empty variable. Each generator writes the file (printf
+#      avoids expanding special chars) and logs details.
 # 1.5-1.8) 各 agent 自定义端点配置（可选）—— 按环境变量自动生成
-#      通用守卫 gen_config：两个必填变量都设置且目标文件不存在 → mkdir + 调用生成函数；
-#      只设置其中一个 → 打警告。各生成函数负责写文件（printf 避免特殊字符展开）与详细日志。
-#      已存在的配置文件不会被覆盖（优先用挂载的文件方式配置）。
+#      通用守卫 gen_config：默认目标文件已存在则保留（绝不覆盖）；设 CONFIG_FORCE_OVERWRITE=true
+#      后，只要两个必填变量都设置，每次启动都会按环境变量重新生成并覆盖已有文件。
+#      否则：两个必填变量都设置 → mkdir + 调用生成函数；只设置其中一个 → 打警告并指出为空的那个变量。
+#      各生成函数负责写文件（printf 避免特殊字符展开）与详细日志。
 # ---------------------------------------------------------------------------
+# true = overwrite existing config files when the env vars are complete (useful after editing
+# .env and rebuilding); false (default) = keep existing files (hand edits / mounted files win)
+# true = 所需变量齐全时覆盖已存在的配置文件（改了 .env 重建后重新生成）；false（默认）= 保留已有文件（手工修改 / 挂载的文件优先）
+CONFIG_FORCE_OVERWRITE="$(echo "${CONFIG_FORCE_OVERWRITE:-false}" | tr '[:upper:]' '[:lower:]')"
 gen_config() { # desc path v1 v2 gen n1 n2 / 描述 目标路径 值1 值2 生成函数 变量1名 变量2名
-  local desc="$1" path="$2" v1="$3" v2="$4" gen="$5" n1="$6" n2="${7:-}"
-  if [ -n "$v1" ] && [ -n "$v2" ] && [ ! -f "$path" ]; then
+  local desc="$1" path="$2" v1="$3" v2="$4" gen="$5" n1="$6" n2="${7:-}" missing
+  # Existing file (mounted by you, or generated on an earlier start) takes precedence unless
+  # CONFIG_FORCE_OVERWRITE=true; never report an "incomplete config" warning for an existing file.
+  # 已存在的文件（你挂载的，或上次启动生成的）优先，除非设了 CONFIG_FORCE_OVERWRITE=true；
+  # 文件已存在时不会报「配置不完整」警告。
+  if [ -f "$path" ] && [ "$CONFIG_FORCE_OVERWRITE" != "true" ]; then
+    if [ -n "$v1" ] || [ -n "$v2" ]; then
+      log "$desc: keeping existing $path (not overwritten; set CONFIG_FORCE_OVERWRITE=true in .env or delete it to regenerate from env) | $desc：保留已存在的 $path（不覆盖；如需按环境变量重新生成，在 .env 里设 CONFIG_FORCE_OVERWRITE=true，或删除该文件后重启容器）"
+    fi
+    return 0
+  fi
+  if [ -n "$v1" ] && [ -n "$v2" ]; then
+    if [ -f "$path" ]; then
+      # A read-only mount or a file owned by another user cannot be rewritten: warn and keep
+      # it instead of failing the redirect (which would abort the whole entrypoint).
+      # 只读挂载或属主是其他用户的文件无法重写：打警告并保留，避免重定向失败导致整个 entrypoint 退出。
+      if [ ! -w "$path" ]; then
+        log "WARNING: $desc: cannot overwrite existing $path (not writable — read-only mount or owned by another user); keeping it | $desc：无法覆盖已存在的 $path（不可写 —— 只读挂载或属主是其他用户），保留该文件"
+        return 0
+      fi
+      log "$desc: overwriting existing $path (CONFIG_FORCE_OVERWRITE=true) | $desc：覆盖已存在的 $path（CONFIG_FORCE_OVERWRITE=true）"
+    fi
     mkdir -p "$(dirname "$path")"
     "$gen"
   elif [ -n "$v1" ] || [ -n "$v2" ]; then
-    log "WARNING: incomplete $desc config — set both $n1 and $n2 to generate $(basename "$path") | $desc 配置不完整 —— 需要同时设置 $n1 和 $n2 才会生成 $(basename "$path")"
+    if [ -n "$v1" ]; then missing="$n2"; else missing="$n1"; fi
+    log "WARNING: incomplete $desc config — $missing is empty; set both $n1 and $n2 to generate $(basename "$path") | $desc 配置不完整 —— $missing 为空；需要同时设置 $n1 和 $n2 才会生成 $(basename "$path")"
   fi
 }
 

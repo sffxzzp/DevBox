@@ -115,8 +115,8 @@ Codex、OpenCode、Grok、Pi 都可以不走官方端点，改接任意 OpenAI �
 
 四种 agent 共同的规则：
 
-- **两个变量都要设**。只设一个，devbox 会打警告并且不生成任何文件。
-- **已有文件优先**。目标文件已存在时（比如你自己挂载了一份）devbox 完全不碰它——生成器覆盖不到的东西，就靠这种方式手工微调。
+- **两个变量都要设**。还没有配置文件时，只设一个 devbox 会打警告并且不生成任何文件。
+- **默认已有文件优先**。目标文件已存在时（比如你自己挂载了一份）devbox 完全不碰它——生成器覆盖不到的东西，就靠这种方式手工微调。改了 `.env` 重建后想按环境变量重新生成，有两种办法：在 `.env` 里设 `CONFIG_FORCE_OVERWRITE=true`（以后每次启动都会覆盖），或者删掉该文件再重启容器（只重新生成一次）。
 - `*_MODEL` 都支持逗号分隔多个模型 ID（Codex 例外，它只有一个默认模型）。
 - 现成的示例文件在 [`examples/`](examples/)；其中 `claude-settings.example.json` 演示了怎么把 Claude Code 的网关配置放进 `~/.claude/settings.json`。
 
@@ -238,7 +238,7 @@ docker compose up -d --build
 `~/.local` 是容器里 agent 的安装区（对应宿主机上的 `./data/.local`，所以重建后依然存在）。注意它同时也会清掉你自己以用户级装在那里的东西；另外，脚本装的 agent 只有把二进制放在 `~/.local/bin` 时才会被这条清到——`command -v <agent>` 指向别处的话，要单独删那个路径。
 
 **Q: 怎么手工微调自动生成的配置——比如某个模型不能开 reasoning？**
-A: devbox 从不覆盖已存在的配置文件，直接在原地改就行（在 `./data` 里，例如 `data/.pi/agent/models.json`），或者挂载自己的一份。agent 运行时重新读取的文件不需要重启容器；挂载是更稳妥的做法，因为容器内改的内容重建后就没了。
+A: 默认情况下 devbox 从不覆盖已存在的配置文件，直接在原地改就行（在 `./data` 里，例如 `data/.pi/agent/models.json`），或者挂载自己的一份。agent 运行时重新读取的文件不需要重启容器；挂载是更稳妥的做法，因为容器内改的内容重建后就没了。注意：如果设了 `CONFIG_FORCE_OVERWRITE=true`，每次启动都会按 `.env` 覆盖这些文件，手工改动会被冲掉。
 
 **Q: 能让 agent 自己装系统包吗？**
 A: 可以——`devbox` 用户有**免密 sudo**，在会话里让 Claude Code 等 agent 用 `sudo` 装系统依赖（如 `sudo apt-get install -y build-essential`），你在手机上审批一下，它就能自己装完。语言级依赖（npm / pip / venv）不需要 sudo。
@@ -287,6 +287,7 @@ A: 可以——`devbox` 用户有**免密 sudo**，在会话里让 Claude Code �
 | | `TS_SSH` | `true` | `true` = 启用 Tailscale SSH，`false` = 关闭 |
 | | `TS_EXTRA_ARGS` | - | 额外的 `tailscale up` 参数 |
 | **其他** | `WORKSPACE_ROOT` | `/workspace` | 控制层允许浏览、新建会话的目录（`docker-compose.yml` 已设好） |
+| | `CONFIG_FORCE_OVERWRITE` | `false` | `true` = 每次启动只要所需变量齐全，就按环境变量重新生成并覆盖已有的 agent 配置（Codex / Grok / Pi / OpenCode）；默认保留已有文件（手工修改 / 挂载的文件优先） |
 
 **构建期参数**——这些传给 `docker build` / `docker compose build`，不写在 `.env` 里：
 
