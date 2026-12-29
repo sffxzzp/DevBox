@@ -115,8 +115,8 @@ Codex, OpenCode, Grok and Pi can talk to any OpenAI-compatible gateway instead o
 
 Rules that apply to all four:
 
-- **Both** variables must be set. Set only one and devbox warns and generates nothing.
-- **An existing file always wins.** If the target file is already there — say you mounted your own — devbox leaves it untouched. That is how you hand-tune anything the generator does not cover.
+- **Both** variables must be set. When no config file exists yet, setting only one makes devbox warn and generate nothing.
+- **An existing file wins by default.** If the target file is already there — say you mounted your own — devbox leaves it untouched. That is how you hand-tune anything the generator does not cover. To regenerate it from env after you change `.env` and rebuild, either set `CONFIG_FORCE_OVERWRITE=true` (overwrites on every start whenever the required vars are set) or delete the file and restart the container (one-time regeneration).
 - `*_MODEL` takes a comma-separated list of model IDs (Codex excepted: there it is the single default model).
 - Ready-made files live in [`examples/`](examples/), including `claude-settings.example.json` for putting Claude Code's gateway settings in `~/.claude/settings.json`.
 
@@ -238,7 +238,7 @@ docker compose up -d --build
 `~/.local` is the agent install area inside the container (it is `./data/.local` on the host, which is why it survives rebuilds). Be aware it also clears anything else you installed there at the user level, and that it only catches the script-installed agents whose binaries landed in `~/.local/bin` — if `command -v <agent>` points somewhere else, remove that path separately.
 
 **Q: How do I hand-tune a generated config — say a model that must not run in reasoning mode?**
-A: devbox never overwrites an existing config file, so just edit it in place (inside `./data`, e.g. `data/.pi/agent/models.json`), or mount your own. Files the agent re-reads at runtime need no container restart; mounting is the durable option because an edit inside the container is lost on rebuild.
+A: By default devbox never overwrites an existing config file, so just edit it in place (inside `./data`, e.g. `data/.pi/agent/models.json`), or mount your own. Files the agent re-reads at runtime need no container restart; mounting is the durable option because an edit inside the container is lost on rebuild. Note: with `CONFIG_FORCE_OVERWRITE=true`, those files are overwritten from `.env` on every start, so hand edits are lost.
 
 **Q: Can an agent install OS packages itself?**
 A: Yes — the `devbox` user has **passwordless sudo**, so ask Claude Code and friends to use `sudo` for system dependencies (e.g. `sudo apt-get install -y build-essential`), approve it on your phone, and the agent completes the install on its own. Language-level dependencies (npm / pip / venv) need no sudo.
@@ -287,6 +287,7 @@ All of these go in `.env`:
 | | `TS_SSH` | `true` | `true` = enable Tailscale SSH, `false` = disable |
 | | `TS_EXTRA_ARGS` | - | Extra `tailscale up` arguments |
 | **Misc** | `WORKSPACE_ROOT` | `/workspace` | Directory the control layer may browse and create sessions in (already set by `docker-compose.yml`) |
+| | `CONFIG_FORCE_OVERWRITE` | `false` | `true` = regenerate and overwrite existing agent configs (Codex / Grok / Pi / OpenCode) from env on every start when their vars are complete; default keeps existing files (hand edits / mounted files win) |
 
 **Build-time arguments** — pass these to `docker build` / `docker compose build`, not `.env`:
 
